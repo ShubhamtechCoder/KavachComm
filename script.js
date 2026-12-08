@@ -2,6 +2,7 @@
 const BASE_PIN = "2024"; // Your specified base PIN
 const PIN_REFRESH_SECONDS = 30;
 const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB
+const LOCK_DURATION_MS = 10 * 60 * 1000; // lockout after 3 wrong PINs: 10 minutes
 const EMERGENCY_CONTACTS = [
   { name: "Security Team", number: "+1-555-123-4567" },
   { name: "IT Support", number: "+1-555-987-6543" },
@@ -67,6 +68,7 @@ let pinRefreshTimer;
 let emergencyProtocolActive = false;
 let failedAttempts = 0;
 let lastAttemptTime = 0;
+let lockCountdownTimer;
 let currentEncryptionKey = null;
 
 // Initialize
@@ -139,7 +141,7 @@ function startPinRefreshCountdown() {
 
 // Authentication
 function authenticate() {
-    if (emergencyProtocolActive) {
+    if (isSystemLocked()) {
         showEmergencyLockdown();
         return;
     }
@@ -194,8 +196,7 @@ function authenticate() {
         
         if (failedAttempts >= 3) {
             setTimeout(() => {
-                lockSystem();
-                pinError.textContent = "System locked due to multiple failed attempts";
+                lockSystem(LOCK_DURATION_MS, 'multiple failed PIN attempts');
             }, 1000);
         }
     }
@@ -215,7 +216,7 @@ function simulateDecryption(text) {
 }
 
 function encryptMessage() {
-    if (emergencyProtocolActive) {
+    if (isSystemLocked()) {
         showEmergencyLockdown();
         return;
     }
@@ -245,7 +246,7 @@ function encryptMessage() {
 }
 
 function decryptMessage() {
-    if (emergencyProtocolActive) {
+    if (isSystemLocked()) {
         showEmergencyLockdown();
         return;
     }
@@ -924,18 +925,79 @@ function updateThreatDisplay() {
 }
 
 // Emergency Protocols
-function lockSystem() {
+// durationMs = null -> locked until supervisor authorization (manual lock)
+// durationMs = number -> automatically unlocks after that many milliseconds
+function lockSystem(durationMs = null, reason = 'user request') {
     emergencyProtocolActive = true;
-    localStorage.setItem('emergencyLock', 'true');
-    alert("SYSTEM LOCKED: All functions disabled until supervisor authorization");
+
+    if (durationMs) {
+        localStorage.setItem('lockUntil', String(Date.now() + durationMs));
+        localStorage.removeItem('emergencyLock');
+        alert(`SYSTEM LOCKED for ${Math.round(durationMs / 60000)} minutes due to ${reason}.`);
+    } else {
+        localStorage.setItem('emergencyLock', 'true');
+        alert("SYSTEM LOCKED: All functions disabled until supervisor authorization");
+    }
+
     logout();
     emergencyModal.style.display = "none";
-    
+    startLockCountdown();
+
     addToMessageHistory({
         type: 'system',
-        content: 'System locked by user',
+        content: durationMs
+            ? `System locked for ${Math.round(durationMs / 60000)} minutes (${reason})`
+            : 'System locked by user',
         timestamp: new Date().toISOString()
     });
+}
+
+// Returns true while locked; automatically clears an expired timed lock
+function isSystemLocked() {
+    if (localStorage.getItem('emergencyLock') === 'true') {
+        emergencyProtocolActive = true;
+        return true;
+    }
+
+    const lockUntil = parseInt(localStorage.getItem('lockUntil'), 10);
+    if (lockUntil && Date.now() < lockUntil) {
+        emergencyProtocolActive = true;
+        return true;
+    }
+
+    if (lockUntil) {
+        // timed lock has expired
+        localStorage.removeItem('lockUntil');
+        failedAttempts = 0;
+    }
+    emergencyProtocolActive = false;
+    return false;
+}
+
+function getLockRemainingText() {
+    const lockUntil = parseInt(localStorage.getItem('lockUntil'), 10);
+    if (!lockUntil) return "until supervisor authorization";
+    const secs = Math.max(0, Math.ceil((lockUntil - Date.now()) / 1000));
+    const m = Math.floor(secs / 60);
+    const s = (secs % 60).toString().padStart(2, '0');
+    return `Try again in ${m}:${s}`;
+}
+
+// Shows a live countdown on the PIN screen until the lock expires
+function startLockCountdown() {
+    clearInterval(lockCountdownTimer);
+    const tick = () => {
+        if (isSystemLocked()) {
+            pinError.textContent = `System locked. ${getLockRemainingText()}`;
+        } else {
+            clearInterval(lockCountdownTimer);
+            pinError.textContent = "Lock expired. You may enter your PIN.";
+        }
+    };
+    tick();
+    if (isSystemLocked()) {
+        lockCountdownTimer = setInterval(tick, 1000);
+    }
 }
 
 function wipeData() {
@@ -991,7 +1053,7 @@ function activateDecoy() {
 }
 
 function showEmergencyLockdown() {
-    alert("SYSTEM LOCKED: Emergency protocols active. All functions disabled.");
+    alert(`SYSTEM LOCKED: Emergency protocols active. All functions disabled. ${getLockRemainingText()}`);
 }
 
 function renderEmergencyContacts() {
@@ -1055,7 +1117,7 @@ function setupEventListeners() {
     });
     
     // Emergency actions
-    lockSystemBtn.addEventListener('click', lockSystem);
+    lockSystemBtn.addEventListener('click', () => lockSystem());
     wipeDataBtn.addEventListener('click', wipeData);
     fakeScreenBtn.addEventListener('click', activateDecoy);
     wipeKeysBtn.addEventListener('click', wipeKeyVault);
@@ -1163,8 +1225,8 @@ function setupEventListeners() {
     document.getElementById('wipe-vault-btn').addEventListener('click', wipeKeyVault);
     
     // Check for emergency lock on load
-    if (localStorage.getItem('emergencyLock') === 'true') {
-        emergencyProtocolActive = true;
+    if (isSystemLocked()) {
+        startLockCountdown();
         showEmergencyLockdown();
     }
     
